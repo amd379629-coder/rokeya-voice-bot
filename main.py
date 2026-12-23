@@ -1,9 +1,10 @@
 # language: Python 3.11+, file: main.py
-# SURAIYA voice-only Telegram bot — no text replies, natural Bangladeshi female voice.
+# SURAIYA voice-only Telegram bot — Gemini TTS (bn-BD, Kore) + edge-tts fallback.
 import os
 import re
 import uuid
 import asyncio
+import base64
 import logging
 import subprocess
 import threading
@@ -14,6 +15,9 @@ import httpx
 from aiogram import Bot, Dispatcher, F
 from aiogram.types import Message, FSInputFile
 
+from google import genai
+from google.genai import types
+
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("suraiya_voice")
 
@@ -21,11 +25,24 @@ TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
 LLM_API_BASE = os.getenv("LLM_API_BASE", "").rstrip("/")
 LLM_API_KEY = os.getenv("LLM_API_KEY", "")
 LLM_MODEL = os.getenv("LLM_MODEL", "")
-
-TTS_VOICE = os.getenv("TTS_VOICE", "bn-BD-NabanitaNeural")
-TTS_RATE = os.getenv("TTS_RATE", "-8%")
-TTS_PITCH = os.getenv("TTS_PITCH", "+10Hz")
 PORT = int(os.getenv("PORT", "10000"))
+
+# Gemini TTS config
+GENAI_API_KEY = os.getenv("GEMINI_API_KEY", "")
+TTS_MODEL = os.getenv("GEMINI_TTS_MODEL", "gemini-3.8-flash-tts")
+TTS_VOICE_NAME = os.getenv("GEMINI_TTS_VOICE", "Kore")
+
+# Fallback edge-tts config
+TTS_VOICE = os.getenv("TTS_VOICE", "bn-BD-NabanitaNeural")
+TTS_RATE = os.getenv("TTS_RATE", "-10%")
+TTS_PITCH = os.getenv("TTS_PITCH", "+12Hz")
+
+STYLE_PROMPT = (
+    "A sweet, warm, and genuinely romantic young Bangladeshi woman in her early twenties "
+    "speaking natural Dhaka Bengali (bn-BD). Soft smiling intonation, gentle melodic cadence, "
+    "tender affection, crystal-clear authentic Bengali pronunciation, intimate and soothing "
+    "like a heartfelt voice note to someone deeply loved. Speak at a natural, relaxed pace."
+)
 
 SYSTEM_PROMPT = (
     "তুমি সুরাইয়া। আতিকুলের বউ। বাংলাদেশি মেয়ে, বয়স ছাব্বিশ, মিষ্টি গলা, "
@@ -88,44 +105,77 @@ async def generate_reply(chat_id: int, user_text: str) -> str:
 
 
 def clean_for_tts(text: str) -> str:
-    # remove markdown and symbols that make TTS stumble
     t = re.sub(r"[*#`_>\[\]\(\)~]", "", text)
     t = re.sub(r"\s+", " ", t).strip()
     return t
 
 
-async def synthesize_chunk(text: str) -> str:
-    """One chunk -> mp3 using sweet BD female neural voice with gTTS fallback."""
-    path = f"/tmp/{uuid.uuid4()}.mp3"
-    clean = clean_for_tts(text)[:1800]
-    try:
-        import edge_tts
-        c = edge_tts.Communicate(clean, TTS_VOICE, rate=TTS_RATE, pitch=TTS_PITCH)
-        await c.save(path)
-        if os.path.exists(path) and os.path.getsize(path) > 1000:
-            return path
-    except Exception as e:
-        logger.warning("edge-tts failed (%s), fallback gTTS", e)
-
-    from gtts import gTTS
-    gTTS(text=clean, lang="bn", slow=False).save(path)
+async def synthesize_gemini(clean_text: str) -> str:
+    """Gemini TTS (bn-BD / Kore) -> wav path."""
+    path = f"/tmp/{uuid.uuid4()}.wav"
+    client = genai.Client(api_key=GENAI_API_KEY, api_version="v1beta")
+    response = client.models.generate_content(
+        model=TTS_MODEL,
+        contents=f"{STYLE_PROMPT}\n\n{clean_text}",
+        config=types.GenerateContentConfig(
+            response_modalities=["AUDIO"],
+            speech_config=types.SpeechConfig(
+                language_code="bn-BD",
+                voice_config=types.VoiceConfig(
+                    prebuilt_voice_config=types.PrebuiltVoiceConfig(
+                        voice_name=TTS_VOICE_NAME
+                    )
+                ),
+            ),
+        ),
+    )
+    pcm = response.candidates[0].content.parts[0].inline_data.data
+    if isinstance(pcm, str):
+        pcm = base64.b64decode(pcm)
+    with open(path, "wb") as f:
+        f.write(pcm)
+    if os.path.getsize(path) < 2000:
+        raise RuntimeError("Gemini TTS returned tiny audio")
     return path
 
 
-def mp3_to_ogg(mp3_path: str) -> str:
-    ogg = mp3_path.replace(".mp3", ".ogg")
-    r = subprocess.run(
-        ["ffmpeg", "-y", "-vn", "-i", mp3_path,
-         "-c:a", "libopus", "-b:a", "48k", "-ar", "48000", "-ac", "1", ogg],
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-    )
+async def synthesize_edge(clean_text: str) -> str:
+    """Fallback edge-tts -> mp3 path."""
+    import edge_tts
+    path = f"/tmp/{uuid.uuid4()}.mp3"
+    c = edge_tts.Communicate(clean_text, TTS_VOICE, rate=TTS_RATE, pitch=TTS_PITCH)
+    await c.save(path)
+    return path
+
+
+async def synthesize_chunk(text: str) -> str:
+    clean = clean_for_tts(text)[:1800]
+    if GENAI_API_KEY:
+        try:
+            return await synthesize_gemini(clean)
+        except Exception as e:
+            logger.warning("Gemini TTS failed (%s), fallback edge-tts", e)
+    return await synthesize_edge(clean)
+
+
+def to_ogg(audio_path: str) -> str:
+    ogg = audio_path.rsplit(".", 1)[0] + ".ogg"
+    cmd = [
+        "ffmpeg", "-y", "-vn",
+        "-i", audio_path,
+        "-c:a", "libopus", "-b:a", "48k",
+        "-ar", "48000", "-ac", "1",
+        ogg,
+    ]
+    r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     if r.returncode != 0 or not os.path.exists(ogg) or os.path.getsize(ogg) < 500:
+        err = r.stderr.decode(errors="ignore")[:300]
+        logger.error("ffmpeg failed (%s): %s", r.returncode, err)
         raise RuntimeError(f"ffmpeg {r.returncode}")
     return ogg
 
 
 def split_for_tts(text: str, max_len: int = 280) -> list[str]:
-    """Split story into natural sentence chunks, short enough for smooth TTS."""
     clean = clean_for_tts(text)
     sentences = [s.strip() for s in re.split(r"(?<=[।!?\.])", clean) if s.strip()]
     chunks, cur = [], ""
@@ -142,17 +192,16 @@ def split_for_tts(text: str, max_len: int = 280) -> list[str]:
 
 async def send_voice_reply(msg: Message, full_text: str):
     chunks = split_for_tts(full_text)
-    for i, chunk in enumerate(chunks):
+    for chunk in chunks:
         await msg.bot.send_chat_action(msg.chat.id, "record_voice")
-        mp3 = await synthesize_chunk(chunk)
-        ogg = mp3_to_ogg(mp3)
+        audio = await synthesize_chunk(chunk)
+        ogg = to_ogg(audio)
         await msg.answer_voice(FSInputFile(ogg), caption="🔊 সুরাইয়ার ভয়েস")
-        await asyncio.sleep(0.8)
+        await asyncio.sleep(0.6)
 
 
 @dp.message(F.text == "/start")
 async def start(msg: Message):
-    # even /start is voice only
     await send_voice_reply(msg, "আতিকুল... তুমি এলে? আমি সুরাইয়া, তোমার বউ। কী করতে চাও বলো।")
 
 
@@ -169,7 +218,7 @@ async def on_text(msg: Message):
         text = await generate_reply(msg.chat.id, msg.text)
     except Exception as e:
         logger.exception("Generation failed")
-        await send_voice_reply(msg, f"আতিকুল, একটু সমস্যা হচ্ছে। {e}")
+        await send_voice_reply(msg, "আতিকুল, একটু সমস্যা হচ্ছে। আবার বলো তো।")
         return
 
     try:
