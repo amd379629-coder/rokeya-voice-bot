@@ -1,5 +1,5 @@
 # language: Python 3.11+, file: main.py
-# SURAIYA voice-only Telegram bot — Gemini TTS (bn-BD, Kore) + edge-tts fallback.
+# SURAIYA voice-only Telegram bot — Gemini TTS (bn-BD, Kore) + gTTS fallback.
 import os
 import re
 import uuid
@@ -32,7 +32,7 @@ GENAI_API_KEY = os.getenv("GEMINI_API_KEY", "")
 TTS_MODEL = os.getenv("GEMINI_TTS_MODEL", "gemini-3.8-flash-tts")
 TTS_VOICE_NAME = os.getenv("GEMINI_TTS_VOICE", "Kore")
 
-# Fallback edge-tts config
+# Fallback gTTS/edge config (kept for reference)
 TTS_VOICE = os.getenv("TTS_VOICE", "bn-BD-NabanitaNeural")
 TTS_RATE = os.getenv("TTS_RATE", "-10%")
 TTS_PITCH = os.getenv("TTS_PITCH", "+12Hz")
@@ -113,7 +113,7 @@ def clean_for_tts(text: str) -> str:
 async def synthesize_gemini(clean_text: str) -> str:
     """Gemini TTS (bn-BD / Kore) -> wav path."""
     path = f"/tmp/{uuid.uuid4()}.wav"
-    client = genai.Client(api_key=GENAI_API_KEY, api_version="v1beta")
+    client = genai.Client(api_key=GENAI_API_KEY)
     response = client.models.generate_content(
         model=TTS_MODEL,
         contents=f"{STYLE_PROMPT}\n\n{clean_text}",
@@ -139,23 +139,27 @@ async def synthesize_gemini(clean_text: str) -> str:
     return path
 
 
-async def synthesize_edge(clean_text: str) -> str:
-    """Fallback edge-tts -> mp3 path."""
-    import edge_tts
+def synthesize_gtts(clean_text: str) -> str:
+    """Safe fallback: gTTS Bengali mp3 (no network block like edge-tts)."""
+    from gtts import gTTS
     path = f"/tmp/{uuid.uuid4()}.mp3"
-    c = edge_tts.Communicate(clean_text, TTS_VOICE, rate=TTS_RATE, pitch=TTS_PITCH)
-    await c.save(path)
+    gTTS(text=clean_text, lang="bn", slow=False).save(path)
+    if not os.path.exists(path) or os.path.getsize(path) < 500:
+        raise RuntimeError("gTTS produced empty audio")
     return path
 
 
 async def synthesize_chunk(text: str) -> str:
     clean = clean_for_tts(text)[:1800]
+
     if GENAI_API_KEY:
         try:
             return await synthesize_gemini(clean)
         except Exception as e:
-            logger.warning("Gemini TTS failed (%s), fallback edge-tts", e)
-    return await synthesize_edge(clean)
+            logger.warning("Gemini TTS failed (%s), fallback gTTS", e)
+
+    # run blocking gTTS in thread so event loop stays responsive
+    return await asyncio.to_thread(synthesize_gtts, clean)
 
 
 def to_ogg(audio_path: str) -> str:
