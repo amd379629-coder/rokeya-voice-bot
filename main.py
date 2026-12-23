@@ -67,7 +67,7 @@ def get_suraiya_reply(chat_id: int, user_text: str) -> str:
     )
 
     response = ai.models.generate_content(
-        model="gemini-2.5-flash",
+        model="gemini-3.5-flash-lite",
         contents=prompt,
         config={
             "system_instruction": SURAIYA_PROMPT,
